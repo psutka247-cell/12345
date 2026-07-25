@@ -10,7 +10,9 @@ from typing import Any
 import config
 from automation import press_category
 from audio_utils import AudioFragmentStore
+from classifier import ClassificationResult
 from pipeline import classify_transcript_pipeline
+from stt_quality import validate_stt_result
 from text_utils import trim_repeated_prefix
 
 
@@ -24,9 +26,11 @@ class TranscriptAggregator:
         self._tasks: dict[float, asyncio.Task] = {}
         self._last_emitted_text = ""
 
-    def submit(self, fragment_key: float, text: str, audio) -> None:
-        bucket = self._pending.setdefault(fragment_key, {"texts": [], "audio": audio})
+    def submit(self, fragment_key: float, text: str, audio, confidence: float | None = None) -> None:
+        bucket = self._pending.setdefault(fragment_key, {"texts": [], "audio": audio, "confidence": confidence})
         bucket["audio"] = audio or bucket["audio"]
+        if confidence is not None:
+            bucket["confidence"] = confidence if bucket.get("confidence") is None else min(bucket["confidence"], confidence)
         self._add_unique_text(bucket["texts"], text)
         task = self._tasks.pop(fragment_key, None)
         if task:
@@ -53,18 +57,22 @@ class TranscriptAggregator:
             return
         audio = bucket["audio"]
         text_proc = self._trim_repeated_prefix(" ".join(bucket["texts"]).strip())
-        if not text_proc:
-            return
-        pipeline_result = classify_transcript_pipeline(text_proc, audio.samples if audio else None, audio.sample_rate if audio else config.OUT_RATE)
-        text_proc = pipeline_result.text or text_proc
-        result = pipeline_result.classification
+        confidence = bucket.get("confidence")
+        quality = validate_stt_result(text_proc, confidence=confidence, samples=audio.samples if audio else None, sample_rate=audio.sample_rate if audio else config.OUT_RATE)
+        if not quality.ok:
+            result = ClassificationResult(3, "bad stt quality: " + quality.reason)
+            pipeline_result = None
+            text_proc = ""
+        else:
+            pipeline_result = classify_transcript_pipeline(text_proc, audio.samples if audio else None, audio.sample_rate if audio else config.OUT_RATE)
+            text_proc = pipeline_result.text or text_proc
+            result = pipeline_result.classification
         copy_if_allowed(text_proc, result.category)
-        if result.category in (3, 4) or (config.ENABLE_KEYPRESS_ACTIONS and result.category != 1):
-            press_enter = True if result.category in (3, 4) else config.AUTOMATION_PRESS_ENTER
-            press_category(result.category, press_enter=press_enter, focus_title=config.SITE_WINDOW_TITLE)
+        press_category(result.category, press_enter=False, focus_title=config.SITE_WINDOW_TITLE)
         display_text = text_proc if result.category == 1 else _non_russian_placeholder(result.category)
         try:
-            self.gui_queue.put_nowait((display_text or "<<empty>>", result, {"speakers": pipeline_result.speakers.speaker_count, "processing_seconds": pipeline_result.processing_seconds}))
+            meta = {"speakers": pipeline_result.speakers.speaker_count if pipeline_result else "—", "processing_seconds": pipeline_result.processing_seconds if pipeline_result else 0.0}
+            self.gui_queue.put_nowait((display_text or "<<empty>>", result, meta))
             self._last_emitted_text = text_proc
         except queue.Full:
             self.log("GUI queue full")
@@ -88,6 +96,14 @@ def extract_text(payload: dict[str, Any]) -> str | None:
         value = payload.get(key)
         if isinstance(value, str):
             return value
+    return None
+
+
+def extract_confidence(payload: dict[str, Any]) -> float | None:
+    for key in ("confidence", "probability", "score"):
+        value = payload.get(key)
+        if isinstance(value, (int, float)):
+            return float(value)
     return None
 
 
@@ -127,7 +143,7 @@ async def consumer(ws, gui_queue: queue.Queue, audio_store: AudioFragmentStore, 
             timestamp = extract_timestamp(parsed)
             audio = audio_store.nearest(timestamp)
             fragment_key = audio.timestamp if audio else _timestamp_bucket(timestamp)
-            aggregator.submit(fragment_key, text, audio)
+            aggregator.submit(fragment_key, text, audio, extract_confidence(parsed))
     finally:
         await aggregator.flush_all()
 

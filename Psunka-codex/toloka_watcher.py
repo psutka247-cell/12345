@@ -101,8 +101,9 @@ def select_region_interactively() -> SearchRegion | None:
 
 
 class TolokaWatcher:
-    def __init__(self, on_play_to_pause, log=LOG.info, on_state_change=None):
+    def __init__(self, on_play_to_pause, log=LOG.info, on_state_change=None, on_play_start=None):
         self.on_play_to_pause = on_play_to_pause
+        self.on_play_start = on_play_start
         self.log = log
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -172,6 +173,9 @@ class TolokaWatcher:
         if state == TolokaState.PLAY:
             if not self._play_seen:
                 self._play_seen = True
+                LOG.info("Toloka PLAY: старт записи")
+                if self.on_play_start:
+                    self.on_play_start()
             return
         if state == TolokaState.UNKNOWN:
             return

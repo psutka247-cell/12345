@@ -37,8 +37,8 @@ class MainWindow(QtWidgets.QWidget):
         self.last_text = ""
         self.last_category: int | None = None
         self.wait_user_confirmation = False
-        self.process_event = threading.Event()
-        self.watcher = TolokaWatcher(self.on_toloka_play_to_pause, log=logging.info, on_state_change=self.on_watcher_state)
+        self.recording_event = threading.Event()
+        self.watcher = TolokaWatcher(self.on_toloka_play_to_pause, log=logging.info, on_state_change=self.on_watcher_state, on_play_start=self.on_toloka_play_start)
         self._build_ui()
         self._connect()
         self._start_timer()
@@ -143,7 +143,7 @@ class MainWindow(QtWidgets.QWidget):
         self.client_running = True
         config.PROCESS_ONLY_ON_VOICE = self.process_only_checkbox.isChecked()
         self.status_label.setText("Статус: запущен")
-        self.client_thread = threading.Thread(target=lambda: asyncio.run(client_loop(config.DEVICE, self.gui_queue, self.audio_store, self.process_event, logging.info)), daemon=True)
+        self.client_thread = threading.Thread(target=lambda: asyncio.run(client_loop(config.DEVICE, self.gui_queue, self.audio_store, self.recording_event, logging.info)), daemon=True)
         self.client_thread.start()
         self.watcher.start(sync=True)
         self.append_log("Клиентский поток запущен")
@@ -228,11 +228,17 @@ class MainWindow(QtWidgets.QWidget):
     def on_watcher_state(self, state) -> None:
         QtCore.QMetaObject.invokeMethod(self.watcher_label, "setText", QtCore.Qt.QueuedConnection, QtCore.Q_ARG(str, f"Watcher: {state.value}"))
 
+    def on_toloka_play_start(self) -> None:
+        if self.wait_user_confirmation:
+            return
+        self.append_log("PLAY: запись начата")
+        self.recording_event.set()
+
     def on_toloka_play_to_pause(self) -> None:
         if self.wait_user_confirmation:
             return
-        self.append_log("Разрешён запуск обработки после PLAY -> PAUSE")
-        self.process_event.set()
+        self.append_log("PAUSE: запись остановлена и отправляется в STT")
+        self.recording_event.clear()
 
     def on_select_region(self) -> None:
         self.watcher.stop()
@@ -245,7 +251,7 @@ class MainWindow(QtWidgets.QWidget):
         if self.wait_user_confirmation and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
             self.append_log("Подтверждение пользователем получено")
             self.wait_user_confirmation = False
-            self.process_event.clear()
+            self.recording_event.clear()
             self.status_label.setText("Статус: запущен")
             self.watcher.start(sync=True)
             return

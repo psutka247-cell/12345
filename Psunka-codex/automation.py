@@ -184,7 +184,7 @@ def find_template_on_screen(template_name: str, threshold: float | None = None) 
 
 
 def click_category_by_mouse(category: int, *, submit: bool = True, focus_title: str | None = None) -> AutomationResult:
-    """Select category by mouse using category_panel.png and optional send_button.png."""
+    """Select category by mouse using configured points; templates are only a fallback."""
     pyautogui, error = _import_pyautogui()
     if pyautogui is None:
         return AutomationResult(False, f"pyautogui unavailable: {error!r}")
@@ -192,6 +192,13 @@ def click_category_by_mouse(category: int, *, submit: bool = True, focus_title: 
         return AutomationResult(False, f"unknown category: {category}")
     try:
         try_activate_window_by_title(focus_title)
+        point = config.CATEGORY_POINTS.get(category)
+        if point is not None:
+            x, y = int(point[0]), int(point[1])
+            LOG.info("Наведение и клик категории %s по координатам (%s, %s)", category, x, y)
+            pyautogui.moveTo(x, y)
+            pyautogui.click()
+            return AutomationResult(True, f"clicked category {category}")
         panel = find_template_on_screen("category_panel.png")
         if panel is None:
             return AutomationResult(False, "category panel not found")
@@ -199,13 +206,15 @@ def click_category_by_mouse(category: int, *, submit: bool = True, focus_title: 
         dx, dy = offsets[category]
         x, y = panel.x + dx, panel.y + dy
         LOG.info("Клик категории %s по координатам (%s, %s)", category, x, y)
-        pyautogui.click(x, y)
+        pyautogui.moveTo(x, y)
+        pyautogui.click()
         if submit:
             time.sleep(config.AUTOMATION_KEY_DELAY_SECONDS)
             button = find_template_on_screen("send_button.png")
             if button is None:
                 return AutomationResult(False, "send button not found")
-            pyautogui.click(*button.center)
+            pyautogui.moveTo(*button.center)
+            pyautogui.click()
         return AutomationResult(True, f"clicked category {category}")
     except Exception as exc:
         LOG.error("Ошибка автоматизации Toloka: %r", exc)

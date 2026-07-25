@@ -65,6 +65,12 @@ def float32_to_int16_bytes(samples: np.ndarray) -> bytes:
     return (np.clip(samples, -1.0, 1.0) * 32767).astype(np.int16).tobytes()
 
 
+
+def is_too_short(samples: Optional[np.ndarray], sample_rate: int, min_seconds: float) -> bool:
+    if samples is None or sample_rate <= 0:
+        return True
+    return (samples.size / float(sample_rate)) < min_seconds
+
 def compute_rms(samples: Optional[np.ndarray]) -> float:
     if samples is None or samples.size == 0:
         return 0.0

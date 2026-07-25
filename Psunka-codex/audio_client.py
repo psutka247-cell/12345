@@ -55,7 +55,8 @@ async def post_combined_via_rest(pcm_bytes: bytes, sample_rate: int, semaphore: 
                 log(f"REST upload status: {resp.status}, response: {await resp.text()}")
 
 
-async def producer(ws, device_index, audio_store: AudioFragmentStore, process_event=None, log=print) -> None:
+async def producer(ws, device_index, audio_store: AudioFragmentStore, recording_event=None, log=print) -> None:
+    """Record exactly while Toloka is in PLAY and send the whole recording at PAUSE."""
     loop = asyncio.get_running_loop()
     q: asyncio.Queue[np.ndarray] = asyncio.Queue(maxsize=config.AUDIO_QUEUE_MAX_CHUNKS)
     chosen = choose_device(device_index)
@@ -69,57 +70,65 @@ async def producer(ws, device_index, audio_store: AudioFragmentStore, process_ev
     def callback(indata, frames, time_info, status):
         if status:
             log("sounddevice status: " + str(status))
-        try:
-            loop.call_soon_threadsafe(q.put_nowait, indata.copy())
-        except asyncio.QueueFull:
+        if q.full():
             LOG.warning("Audio queue full: dropping chunk for backpressure")
+            return
+        loop.call_soon_threadsafe(q.put_nowait, indata.copy())
 
     stream = sd.InputStream(device=chosen, samplerate=use_rate, channels=config.IN_CHANNELS, dtype="float32", callback=callback)
     semaphore = asyncio.Semaphore(config.UPLOAD_CONCURRENCY)
-    frag_samples = int(config.OUT_RATE * config.CHUNK_SECONDS)
-    suffix_samples = int(config.OUT_RATE * config.STT_CONTEXT_SUFFIX_SECONDS)
-    prefix_samples = int(config.OUT_RATE * config.STT_CONTEXT_PREFIX_SECONDS)
-    previous_tail = np.array([], dtype=np.float32)
-    chunks: deque[np.ndarray] = deque()
-    length = 0
-    combine: list[bytes] = []
+    preroll: deque[np.ndarray] = deque()
+    preroll_samples = int(config.OUT_RATE * config.AUDIO_PREROLL_SECONDS)
+    preroll_length = 0
+    recording = False
+    recording_chunks: list[np.ndarray] = []
     stream.start()
+    LOG.info("Аудиозахват запущен; ожидание PLAY без фиксированного таймера")
     try:
         while True:
             mono = stereo_to_mono(await q.get())
             resampled = resample_audio(mono, use_rate, config.OUT_RATE)
-            chunks.append(resampled)
-            length += resampled.size
-            while length >= frag_samples + suffix_samples:
-                needed = frag_samples
-                parts: list[np.ndarray] = []
-                while needed:
-                    chunk = chunks.popleft()
-                    parts.append(chunk[:needed])
-                    if chunk.size > needed:
-                        chunks.appendleft(chunk[needed:])
-                    needed -= min(needed, chunk.size)
-                length -= frag_samples
-                core_fragment = np.concatenate(parts).astype(np.float32)
-                suffix_fragment = _peek_samples(chunks, suffix_samples)
-                stt_fragment = np.concatenate([previous_tail, core_fragment, suffix_fragment]).astype(np.float32)
-                previous_tail = core_fragment[-prefix_samples:].copy() if prefix_samples else np.array([], dtype=np.float32)
-                audio_store.add(stt_fragment, config.OUT_RATE)
-                if config.PROCESS_ONLY_ON_VOICE and compute_rms(core_fragment) <= config.RMS_SILENCE_THRESHOLD:
-                    continue
-                if process_event is not None and not process_event.is_set():
-                    continue
-                if process_event is not None:
-                    process_event.clear()
-                pcm = float32_to_int16_bytes(stt_fragment)
-                for offset in range(0, len(pcm), config.SERVER_MAX_PAYLOAD):
-                    await ws.send(pcm[offset : offset + config.SERVER_MAX_PAYLOAD])
-                combine.append(pcm)
-                if len(combine) >= config.COMBINE_COUNT:
-                    asyncio.create_task(post_combined_via_rest(b"".join(combine), config.OUT_RATE, semaphore, log))
-                    combine.clear()
+            if recording_event is not None and recording_event.is_set():
+                if not recording:
+                    recording = True
+                    recording_chunks = list(preroll)
+                    LOG.info("Старт записи по PLAY, pre-roll chunks=%s", len(recording_chunks))
+                recording_chunks.append(resampled)
+                continue
+            if recording:
+                recording = False
+                if resampled.size:
+                    recording_chunks.append(resampled)
+                await _send_recording(recording_chunks, ws, audio_store, semaphore, log)
+                recording_chunks = []
+                preroll.clear()
+                preroll_length = 0
+                continue
+            preroll.append(resampled)
+            preroll_length += resampled.size
+            while preroll_length > preroll_samples and preroll:
+                removed = preroll.popleft()
+                preroll_length -= removed.size
     finally:
         stream.stop(); stream.close()
+
+
+async def _send_recording(chunks: list[np.ndarray], ws, audio_store: AudioFragmentStore, semaphore: asyncio.Semaphore, log=print) -> None:
+    if not chunks:
+        LOG.info("Пустая запись после PAUSE не отправлена")
+        return
+    recording = np.concatenate(chunks).astype(np.float32)
+    audio_store.add(recording, config.OUT_RATE)
+    duration = recording.size / float(config.OUT_RATE)
+    LOG.info("Завершена запись %.3f с; отправка в GigaSTT", duration)
+    if config.PROCESS_ONLY_ON_VOICE and compute_rms(recording) <= config.RMS_SILENCE_THRESHOLD:
+        LOG.info("Запись пропущена VAD как тишина/шум")
+        return
+    pcm = float32_to_int16_bytes(recording)
+    for offset in range(0, len(pcm), config.SERVER_MAX_PAYLOAD):
+        await ws.send(pcm[offset : offset + config.SERVER_MAX_PAYLOAD])
+    if config.COMBINE_COUNT:
+        asyncio.create_task(post_combined_via_rest(pcm, config.OUT_RATE, semaphore, log))
 
 
 def _peek_samples(chunks: list[np.ndarray], sample_count: int) -> np.ndarray:
@@ -138,7 +147,7 @@ def _peek_samples(chunks: list[np.ndarray], sample_count: int) -> np.ndarray:
     return np.concatenate(parts).astype(np.float32)
 
 
-async def client_loop(device_index, gui_queue, audio_store: AudioFragmentStore, process_event=None, log=LOG.info) -> None:
+async def client_loop(device_index, gui_queue, audio_store: AudioFragmentStore, recording_event=None, log=LOG.info) -> None:
     timeout = aiohttp.ClientTimeout(total=300)
     async with aiohttp.ClientSession(timeout=timeout):
         while True:
@@ -146,7 +155,7 @@ async def client_loop(device_index, gui_queue, audio_store: AudioFragmentStore, 
                 log("Подключение к GigaSTT WebSocket")
                 async with websockets.connect(config.WS_URI, max_size=None, ping_interval=10, ping_timeout=config.WS_WATCHDOG_TIMEOUT_SECONDS) as ws:
                     await ws.send(json.dumps({"type": "start", "sample_rate": config.OUT_RATE, "channels": config.OUT_CHANNELS, "format": "pcm16"}))
-                    await asyncio.gather(producer(ws, device_index, audio_store, process_event, log), consumer(ws, gui_queue, audio_store, log))
+                    await asyncio.gather(producer(ws, device_index, audio_store, recording_event, log), consumer(ws, gui_queue, audio_store, log))
             except Exception as exc:
                 LOG.error("Ошибка сети GigaSTT: %r", exc)
                 log("Reconnect GigaSTT after error: " + repr(exc))
