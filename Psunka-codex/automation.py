@@ -61,6 +61,9 @@ def category_key(category) -> str | None:
 
 def press_category(category, *, press_enter: bool = True, focus_title: str | None = None) -> AutomationResult:
     """Compatibility wrapper: choose a category by mouse, not keyboard."""
+    if config.AUTOMATION_SUSPENDED:
+        LOG.info("Автоматизация приостановлена WAIT_USER_CONFIRMATION")
+        return AutomationResult(False, "automation suspended")
     try:
         return click_category_by_mouse(int(category), submit=press_enter, focus_title=focus_title)
     except Exception as exc:
@@ -160,7 +163,7 @@ class TemplateMatch:
 
 
 def find_template_on_screen(template_name: str, threshold: float | None = None) -> TemplateMatch | None:
-    """Find a UI template with mss + OpenCV matchTemplate."""
+    """Find a UI template inside the single configured Toloka search region."""
     import cv2
     import mss
     import numpy as np
@@ -171,8 +174,13 @@ def find_template_on_screen(template_name: str, threshold: float | None = None) 
     if template is None:
         LOG.warning("Шаблон не найден: %s", path)
         return None
+    from toloka_watcher import load_region
+    region = load_region()
+    if region is None:
+        LOG.warning("Общая область Toloka не выбрана; поиск по всему экрану запрещён")
+        return None
     with mss.mss() as sct:
-        shot = sct.grab(sct.monitors[0])
+        shot = sct.grab(region.as_mss())
     frame = cv2.cvtColor(np.array(shot), cv2.COLOR_BGRA2GRAY)
     result = cv2.matchTemplate(frame, template, cv2.TM_CCOEFF_NORMED)
     _, score, _, loc = cv2.minMaxLoc(result)
@@ -180,11 +188,11 @@ def find_template_on_screen(template_name: str, threshold: float | None = None) 
         LOG.warning("Шаблон %s не найден, score=%.3f", template_name, score)
         return None
     LOG.info("Шаблон %s найден: %s score=%.3f", template_name, loc, score)
-    return TemplateMatch(int(loc[0]), int(loc[1]), int(template.shape[1]), int(template.shape[0]), float(score))
+    return TemplateMatch(region.left + int(loc[0]), region.top + int(loc[1]), int(template.shape[1]), int(template.shape[0]), float(score))
 
 
 def click_category_by_mouse(category: int, *, submit: bool = True, focus_title: str | None = None) -> AutomationResult:
-    """Select category by mouse using configured points; templates are only a fallback."""
+    """Select category by mouse through category_panel.png and send_button.png inside Toloka region."""
     pyautogui, error = _import_pyautogui()
     if pyautogui is None:
         return AutomationResult(False, f"pyautogui unavailable: {error!r}")
@@ -192,18 +200,10 @@ def click_category_by_mouse(category: int, *, submit: bool = True, focus_title: 
         return AutomationResult(False, f"unknown category: {category}")
     try:
         try_activate_window_by_title(focus_title)
-        point = config.CATEGORY_POINTS.get(category)
-        if point is not None:
-            x, y = int(point[0]), int(point[1])
-            LOG.info("Наведение и клик категории %s по координатам (%s, %s)", category, x, y)
-            pyautogui.moveTo(x, y)
-            pyautogui.click()
-            return AutomationResult(True, f"clicked category {category}")
         panel = find_template_on_screen("category_panel.png")
         if panel is None:
             return AutomationResult(False, "category panel not found")
-        offsets = {1: (18, 0), 2: (18, 34), 3: (18, 68), 4: (18, 102)}
-        dx, dy = offsets[category]
+        dx, dy = config.CATEGORY_PANEL_OFFSETS[category]
         x, y = panel.x + dx, panel.y + dy
         LOG.info("Клик категории %s по координатам (%s, %s)", category, x, y)
         pyautogui.moveTo(x, y)

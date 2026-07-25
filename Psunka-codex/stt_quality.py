@@ -47,4 +47,9 @@ def validate_stt_result(text: str | None, *, confidence: float | None = None, sa
     words = WORD_RE.findall(value)
     if len(words) < config.STT_MIN_WORDS:
         return STTQualityResult(False, "too few normal words")
+    if all(word.lower() in config.FRAGMENT_MARKERS for word in words):
+        return STTQualityResult(False, "fragment markers only")
+    short_words = sum(1 for word in words if len(word) <= 2)
+    if short_words == len(words) and len(words) <= config.STT_MIN_WORDS:
+        return STTQualityResult(False, "ambiguous short words")
     return STTQualityResult(True, "ok")

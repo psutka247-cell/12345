@@ -111,6 +111,7 @@ class TolokaWatcher:
         self._play_seen = False
         self._templates = None
         self.on_state_change = on_state_change
+        self._last_completion_time = 0.0
 
     def start(self, *, sync: bool = True) -> bool:
         if self._thread and self._thread.is_alive():
@@ -182,6 +183,11 @@ class TolokaWatcher:
         if state == TolokaState.PAUSE:
             if self._play_seen:
                 self._play_seen = False
+                now = time.monotonic()
+                if now - self._last_completion_time < config.TOLOKA_WATCHER_DEBOUNCE_SECONDS:
+                    LOG.info("Watcher debounce: повторный PAUSE проигнорирован")
+                    return
+                self._last_completion_time = now
                 self.on_play_to_pause()
             return
         if state == TolokaState.LOADING:

@@ -182,8 +182,10 @@ class MainWindow(QtWidgets.QWidget):
         if result.category == 1 and config.AUTO_SEND_RUSSIAN_TO_SITE:
             self.watcher.stop()
             self.append_log("Переход в WAIT_USER_CONFIRMATION")
+            self.recording_event.clear()
             send_text_to_site(text, category=1, focus_title=config.SITE_WINDOW_TITLE)
             self.wait_user_confirmation = True
+            config.AUTOMATION_SUSPENDED = True
             self.status_label.setText("Статус: ожидание подтверждения Enter")
 
     def append_log(self, msg: str) -> None:
@@ -251,6 +253,7 @@ class MainWindow(QtWidgets.QWidget):
         if self.wait_user_confirmation and event.key() in (QtCore.Qt.Key_Return, QtCore.Qt.Key_Enter):
             self.append_log("Подтверждение пользователем получено")
             self.wait_user_confirmation = False
+            config.AUTOMATION_SUSPENDED = False
             self.recording_event.clear()
             self.status_label.setText("Статус: запущен")
             self.watcher.start(sync=True)

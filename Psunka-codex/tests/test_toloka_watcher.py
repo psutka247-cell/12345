@@ -32,3 +32,17 @@ def test_loading_resets_play_seen():
     watcher._handle_playback_state(TolokaState.PAUSE)
 
     assert calls == []
+
+
+def test_debounce_blocks_duplicate_play_pause_cycle(monkeypatch):
+    calls = []
+    times = iter([10.0, 10.2])
+    monkeypatch.setattr("toloka_watcher.time.monotonic", lambda: next(times))
+    watcher = TolokaWatcher(lambda: calls.append("done"))
+
+    watcher._handle_playback_state(TolokaState.PLAY)
+    watcher._handle_playback_state(TolokaState.PAUSE)
+    watcher._handle_playback_state(TolokaState.PLAY)
+    watcher._handle_playback_state(TolokaState.PAUSE)
+
+    assert calls == ["done"]
